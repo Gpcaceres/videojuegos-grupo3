@@ -84,7 +84,12 @@ class frmBeginnerManual {
             recognition.onresult = event => {
                 if (activeForm !== this) return;
                 for (let i = event.resultIndex; i < event.results.length; i++) {
-                    this.MRecognition_SpeechRecognized(null, {Result:{Text:event.results[i][0].transcript.trim().toLowerCase()}});
+                    const transcript = event.results[i][0].transcript.trim().toLowerCase();
+                    const words = transcript.replace(/[.,!?;:…¿¡"“”]/g, " ").split(/\s+/).filter(Boolean);
+                    const commands = words.length && words.every(word => this.ObjectWalker.Table.includes(word)) ? words : [transcript];
+                    for (const command of commands) {
+                        this.MRecognition_SpeechRecognized(null, {Result:{Text:command}});
+                    }
                 }
             };
             recognition.onerror = () => {
