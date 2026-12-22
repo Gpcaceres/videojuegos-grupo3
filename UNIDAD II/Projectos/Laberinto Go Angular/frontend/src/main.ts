@@ -1,8 +1,8 @@
-import {Component,HostListener,OnDestroy} from '@angular/core';
+import {Component,HostListener,OnDestroy,NgZone,inject} from '@angular/core';
 import {bootstrapApplication} from '@angular/platform-browser';
 interface State{mode:string;matrix:number[][];row:number;column:number;x:number;y:number;directionText:string;message:string;data:string;running:boolean}
 interface SpeechEvent{results:{length:number;[index:number]:{[index:number]:{transcript:string}}};resultIndex:number}
-interface Recognition{lang:string;continuous:boolean;interimResults:boolean;onresult:((event:SpeechEvent)=>void)|null;onerror:(()=>void)|null;onend:(()=>void)|null;start():void;stop():void}
+interface Recognition{lang:string;continuous:boolean;interimResults:boolean;onstart:(()=>void)|null;onresult:((event:SpeechEvent)=>void)|null;onerror:((event:{error:string})=>void)|null;onend:(()=>void)|null;start():void;stop():void}
 @Component({selector:'app-root',standalone:true,template:`
 <main class="arcade-shell">
 <header class="topbar"><a class="brand" href="./" aria-label="Laberinto con IA, inicio"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>LAB<span class="accent">/</span>AI</a><span class="edition">ARCADE EDITION</span><span class="tagline">UN CAMINO. MUCHAS DECISIONES.</span></header>
@@ -26,7 +26,7 @@ interface Recognition{lang:string;continuous:boolean;interimResults:boolean;onre
 <aside class="control-panel"><div class="panel-title"><span class="mode-icon" [class.dpad]="mode === 'manual'" aria-hidden="true">@if(mode === "manual") {<i></i>} @else { {{mode === "left" ? "L" : "R"}} }</span><div><p class="eyebrow">MODO DE JUEGO</p><h2>{{mode === "manual" ? "Manual" : mode === "left" ? "Mano izquierda" : "Mano derecha"}}</h2></div></div>
 @if(mode === "manual") {
 <div class="panel-section"><h3>EL TECLADO ES TU MANDO</h3><div class="keyboard" aria-hidden="true"><kbd class="up-key">↑</kbd><kbd>←</kbd><kbd>↓</kbd><kbd>→</kbd></div><p>Usa las flechas para moverte por los caminos del laberinto.</p></div>
-<div class="panel-section"><h3>TAMBIÉN PUEDES USAR TU VOZ</h3><div class="voice-commands"><code>right</code><code>left</code><code>up</code><code>down</code></div><p class="speech-status">{{speechStatus}}</p><label class="field-label">Reconocimiento de voz<textarea readonly [value]="state?.data || ''" placeholder="Los textos reconocidos aparecerán aquí."></textarea></label></div>
+<div class="panel-section"><h3>TAMBIÉN PUEDES USAR TU VOZ</h3><div class="voice-commands"><code>right</code><code>left</code><code>up</code><code>down</code></div><p class="speech-status" role="status">{{speechStatus}}</p><button class="secondary-button" (click)="StartSpeech()">REACTIVAR MICRÓFONO</button><label class="field-label">Reconocimiento de voz<textarea readonly [value]="state?.data || ''" placeholder="Los textos reconocidos aparecerán aquí."></textarea></label></div>
 } @else {
 <div class="panel-section"><h3>CADA PARED ES UNA PISTA</h3><p>La IA seguirá la pared {{mode === "left" ? "izquierda" : "derecha"}} hasta encontrar la salida. Observa sus decisiones en cada giro.</p><button class="primary-button" (click)="solve()" [disabled]="busy"><span aria-hidden="true">■</span>{{state?.running ? "REINICIAR RECORRIDO" : state?.message ? "VOLVER A RESOLVER" : "RESOLVER LABERINTO"}}</button></div>
 <div class="panel-section"><label class="field-label">Dirección<input readonly [value]="state?.directionText || ''" placeholder="Sin indicación"></label><p class="panel-hint">Un mismo escenario, una ruta diferente para cada mano.</p></div>
@@ -41,6 +41,8 @@ interface Recognition{lang:string;continuous:boolean;interimResults:boolean;onre
 class App implements OnDestroy{
 mode='';state:State|null=null;busy=false;error='';closed=false;speechStatus='';
 private readonly session=crypto.randomUUID();private timer:ReturnType<typeof setTimeout>|undefined;private recognition:Recognition|undefined;private queue:Promise<void>=Promise.resolve();private epoch=0;
+private speechTimer:ReturnType<typeof setTimeout>|undefined;
+private readonly zone=inject(NgZone);
 private request(action:string,key='',mode=this.mode):Promise<State|null>{
 const generation=this.epoch;let result:State|null=null;
 const job=this.queue.then(async()=>{if(generation!==this.epoch)return;this.busy=true;
@@ -52,14 +54,52 @@ async load(mode:string){this.epoch++;this.stop();this.mode=mode;this.closed=fals
 async solve(){this.stop();const state=await this.request('solve');if(state?.running)this.schedule();}
 private schedule(){this.timer=setTimeout(async()=>{const state=await this.request('tick');if(state?.running)this.schedule();},50);}
 @HostListener('window:keydown',['$event']) async keydown(event:KeyboardEvent){if(this.mode==='manual'&&['ArrowRight','ArrowLeft','ArrowUp','ArrowDown'].includes(event.key)){event.preventDefault();await this.request('key',event.key);}}
-private StartSpeech(){
+StartSpeech(){
+if(this.mode!=='manual')return;
+this.stopSpeech();
 const speechWindow=window as unknown as {SpeechRecognition?:new()=>Recognition;webkitSpeechRecognition?:new()=>Recognition};const Constructor=speechWindow.SpeechRecognition||speechWindow.webkitSpeechRecognition;
 if(!Constructor){this.speechStatus='Reconocimiento de voz no disponible en este navegador.';return;}
 const recognition=new Constructor();this.recognition=recognition;recognition.lang='en-US';recognition.continuous=true;recognition.interimResults=false;
-recognition.onresult=event=>{for(let i=event.resultIndex;i<event.results.length;i++){void this.request('speech',event.results[i][0].transcript.trim().toLowerCase());}};
-recognition.onerror=()=>{this.speechStatus='No se pudo iniciar el micrófono. Usa las flechas del teclado.';};recognition.onend=()=>{if(this.recognition===recognition)this.speechStatus='Reconocimiento de voz detenido.';};
-try{recognition.start();this.speechStatus='Voz activada: permite el acceso al micrófono.';}catch{this.speechStatus='Reconocimiento de voz no disponible.';}}
-private stop(){if(this.timer)clearTimeout(this.timer);this.timer=undefined;this.recognition?.stop();this.recognition=undefined;}
+let failed=false;let retries=0;
+const active=()=>this.recognition===recognition&&this.mode==='manual';
+const start=()=>{if(!active())return;this.speechStatus='Iniciando voz: permite el acceso al micrófono si se solicita.';try{recognition.start();}catch{failed=true;this.speechStatus='No se pudo iniciar la voz. Pulsa Reactivar micrófono para reintentar.';}};
+recognition.onstart=()=>{if(active())this.speechStatus='Micrófono activo. Di: right, left, up o down.';};
+recognition.onresult=event=>this.zone.run(()=>{
+if(!active())return;retries=0;
+for(let i=event.resultIndex;i<event.results.length;i++){
+const transcript=event.results[i][0].transcript.trim().toLowerCase();
+const words=transcript.replace(/[.,!?;:…¿¡"“”]/g,' ').split(/\s+/).filter(Boolean);
+const commands=words.length&&words.every(word=>['right','left','up','down'].includes(word))?words:[transcript];
+for(const command of commands)void this.request('speech',command);
+}
+});
+recognition.onerror=event=>{
+if(!active())return;
+if(event.error==='no-speech'){this.speechStatus='No se detectó voz. Esperando un comando…';return;}
+failed=true;
+const messages:Record<string,string>={
+'not-allowed':'Acceso al micrófono bloqueado. Permítelo en el navegador y pulsa Reactivar micrófono.',
+'service-not-allowed':'El navegador bloqueó el servicio de voz. Prueba en otro navegador compatible.',
+'audio-capture':'No se pudo capturar audio. Revisa el micrófono y pulsa Reactivar micrófono.',
+'network':'No se pudo conectar al servicio de voz. Revisa Internet y pulsa Reactivar micrófono.',
+'aborted':'La escucha se interrumpió. Pulsa Reactivar micrófono para reintentar.',
+'language-not-supported':'El servicio de voz no admite el idioma inglés configurado.'};
+this.speechStatus=messages[event.error]||'Error de reconocimiento ('+event.error+'). Pulsa Reactivar micrófono para reintentar.';
+};
+recognition.onend=()=>{
+if(!active()||failed)return;
+if(retries>=3){this.speechStatus='La escucha terminó sin recibir comandos. Pulsa Reactivar micrófono para reintentar.';return;}
+retries++;this.speechStatus='Reactivando la escucha…';
+this.speechTimer=setTimeout(()=>{this.speechTimer=undefined;start();},500);
+};
+// Speech API callbacks can run outside Angular's change detection.
+const onstart=recognition.onstart,onerror=recognition.onerror,onend=recognition.onend;
+recognition.onstart=()=>this.zone.run(onstart);
+recognition.onerror=event=>this.zone.run(()=>onerror(event));
+recognition.onend=()=>this.zone.run(onend);
+start();}
+private stopSpeech(){if(this.speechTimer)clearTimeout(this.speechTimer);this.speechTimer=undefined;const recognition=this.recognition;this.recognition=undefined;if(recognition){recognition.onstart=null;recognition.onresult=null;recognition.onerror=null;recognition.onend=null;recognition.stop();}}
+private stop(){if(this.timer)clearTimeout(this.timer);this.timer=undefined;this.stopSpeech();}
 async exit(){this.epoch++;this.stop();await this.request('exit');this.closed=!this.mode;this.mode='';this.state=null;}
 ngOnDestroy(){this.stop();}}
 bootstrapApplication(App).catch(console.error);
